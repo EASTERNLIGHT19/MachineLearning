@@ -1,23 +1,23 @@
-### 데이터셋
-#### 비정제 텍스트 데이터셋
- 1. 일상대화 한국어 멀티세션 데이터(AI Hub)
-  - 다운로드 링크(https://aihub.or.kr/aihubdata/data/view.do?srchOptnCnd=OPTNCND001&currMenu=115&topMenu=100&searchKeyword=%ED%95%9C%EA%B5%AD%EC%96%B4+%EB%A9%80%ED%8B%B0%EC%84%B8%EC%85%98+%EB%8C%80%ED%99%94&aihubDataSe=data&dataSetSn=71678)
-  - 데이터셋 크기: 61,553
-  - 일상음성대화 텍스트 변화 데이터, 발화자 지역 분포: 4개 지역 별 인구분포 기준 10% 오차 내 모집, 전문지식 답변 수: 한 세션 당 최소 1번, 전문지식 출처 수: 한 세션 당 최소 1번, 성별 : 한 성별 최대 60%, 연령대 : 한 연령대 비율 최대 40% 넘지 않음  
+# Data Directory (Zero-Local-Storage Streaming)
 
- 2. everytime_ai(Github)
-  - 다운로드 링크(https://github.com/Dumul-KJH/everytime_ai/tree/main)
-  - 데이터셋 크기: 26,643
-  - KAIST 에브리타임 대학생 커뮤니티 게시물 텍스트, 2022년도 대화, 2023년도 대화 
+본 디렉터리는 대용량 원본 데이터셋을 로컬에 저장하지 않고 원격 스트림으로 불러오는 로더와 어휘 사전만 보관합니다.
 
+## 데이터 출처별 스트리밍 방식
 
- 3.  kor_unsmile(Hugging Face Datasets)
-  - 다운로드 링크(https://huggingface.co/datasets/smilegate-ai/kor_unsmile)
-  - 데이터셋 크기: 18,742
-  - 인터넷 커뮤니티 텍스트, **혐오표현(다중 레이블):** 10,139개, **악플/욕설:** 3,929개, **Clean (정상 발화):** 4,674개
+1. 국립국어원 모두의 말뭉치 (https://corpus.korean.go.kr)
+   - 신청/다운로드: https://kli.korean.go.kr/corpus/main/requestMain.do
+   - 대상: 신문 말뭉치, 문학(소설) 말뭉치, 메신저/웹 말뭉치
+   - 인증이 필요한 데이터이므로 승인 후 획득한 URL 또는 아카이브 파일(`.zip`, `.tar.gz`)을 `--nikl_sources` 인자로 넘기면 압축을 풀지 않고 메모리 스트림으로 직접 읽습니다.
 
-#### 정제 텍스트 데이터셋
- 1. 신문 말뭉치(모두의 말뭉치)
-  - 다운로드 링크(https://kli.korean.go.kr/corpus/main/requestMain.do)
-  - 데이터셋 크기: 각 연도별 약 970,000
-  - 2020년부터 2025년까지 각 연도별 신문 텍스트, 여러 분야의 기사 포함
+2. AI Hub 한국어 멀티세션 대화 (dataSetSn=71678)
+   - 다운로드 안내: https://aihub.or.kr
+   - 인증이 필요한 데이터이므로 승인 후 획득한 URL 또는 아카이브 파일을 `--aihub_sources` 인자로 넘기면 화자의 `age` / `age_group` 메타데이터를 5개 세대 라벨(0..4)로 자동 매핑하여 스트림 파싱합니다.
+
+3. Hugging Face Datasets (`smilegate-ai/kor_unsmile`)
+   - 링크: https://huggingface.co/datasets/smilegate-ai/kor_unsmile
+   - `streaming=True` 옵션으로 로컬 디스크 저장 없이 실시간 스트리밍합니다.
+
+4. GitHub 오픈소스 에브리타임 데이터셋
+   - `Dumul-KJH/everytime_ai` (https://github.com/Dumul-KJH/everytime_ai/tree/main)
+   - `joel-jo-querypie/evrytime-emotion-prediction` (https://github.com/joel-jo-querypie/evrytime-emotion-prediction)
+   - HTTPS Raw URL을 `requests.get(..., stream=True)`로 메모리 내에서 직접 파싱합니다.

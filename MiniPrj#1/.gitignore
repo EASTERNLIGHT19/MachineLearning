@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Datasets are streamed in-memory; never commit raw or unpacked data
+data/raw/
+data/processed/
+*.zip
+*.tar.gz
+*.tgz
+
+# Trained checkpoints (share via Hugging Face Hub or cloud storage)
+models/checkpoints/
+*.pt
+*.bin
+*.safetensors
