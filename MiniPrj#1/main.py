@@ -56,7 +56,8 @@ def format_prediction(res: Dict) -> str:
         "-" * 72,
         f"입력 텍스트 : {res['input_text']}",
         f"생성 연도   : {res['input_year']}",
-        f"예측 세대   : {res['predicted_generation']} (신뢰도: {res['confidence'] * 100:.1f}%)",
+        f"예측 세대   : {res['predicted_generation']} (신뢰도: {res['confidence'] * 100:.1f}%)"
+        + (" [공통어 비중 높음 - 판별 유보 권장]" if res.get("is_ambiguous_common_text") else ""),
         "세대별 확률 : " + " | ".join(f"{k}: {v * 100:.1f}%" for k, v in res["generation_probabilities"].items()),
         f"텍스트 유형 : {tt['predicted_type']} ({'정제 텍스트' if tt['is_clean_text'] else '비정제 텍스트'}, 정제확률 {tt['clean_probability'] * 100:.1f}%)",
         f"분기 모델   : {res['routed_backbone_model']}",
@@ -91,7 +92,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--text", type=str, default=None, help="Korean text to analyze.")
     parser.add_argument("--year", type=int, default=DEFAULT_YEAR, help="Creation year of the text.")
     parser.add_argument("--routing", choices=["hard", "soft"], default="hard", help="Routing mode between KoELECTRA and KcELECTRA.")
-    parser.add_argument("--lexical_weight", type=float, default=0.70, help="Weight for lexical/temporal adjustment logits.")
+    parser.add_argument("--lexical_weight", type=float, default=0.85, help="Weight for lexical/temporal adjustment logits.")
     parser.add_argument("--checkpoint_dir", type=Path, default=CHECKPOINT_DIR)
     parser.add_argument("--demo", action="store_true", help="Run built-in multi-generation & multi-era demo suite.")
     parser.add_argument("--interactive", action="store_true", help="Run interactive REPL mode.")

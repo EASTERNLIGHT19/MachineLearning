@@ -10,7 +10,6 @@ Implements required domain features:
 from __future__ import annotations
 
 import json
-import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,23 +26,32 @@ from config import (
     NUM_GENERATIONS,
 )
 
-# Domain-to-Generation Association Prior Matrix (shape: [4 doc_types, 5 generations])
-# Rows correspond to DOC_TYPE_LABELS = ["news", "novel", "community", "dialogue"]
-# Cols correspond to GENERATION_LABELS = ["10대", "20대", "30대", "40대", "50대 이상"]
-# Values represent mild log-prior adjustments reflecting authorship demographics by genre.
+# Mild Domain-to-Generation Association Prior Matrix (shape: [4 doc_types, 5 generations])
+# Acts as a calibrated tie-breaker when text is ambiguous without overpowering lexical/neural cues.
 DOMAIN_AGE_PRIOR: np.ndarray = np.array(
     [
-        [-0.45, 0.05, 0.25, 0.25, 0.15],   # news: mostly journalists aged 20s-50s+
-        [-0.35, 0.00, 0.20, 0.25, 0.25],   # novel: professional/literary authors 30s-50s+
-        [0.25, 0.30, 0.10, -0.10, -0.25],  # community: skewed toward 10s-30s
-        [0.05, 0.05, 0.05, 0.00, 0.00],    # dialogue: broadly balanced across generations
+        [-0.18, 0.00, 0.12, 0.12, 0.06],   # news
+        [-0.15, 0.00, 0.10, 0.10, 0.10],   # novel
+        [0.12, 0.16, 0.05, -0.05, -0.12],  # community
+        [0.02, 0.02, 0.02, 0.00, 0.00],    # dialogue
     ],
     dtype=np.float32,
 )
 
+# Compound false-positive guards for short Korean keywords
+_FALSE_POSITIVE_COMPOUNDS: Dict[str, Tuple[str, ...]] = {
+    "전세": ("전세계", "전세권", "전세버스"),
+    "수시": ("수시로", "수시채용"),
+    "정시": ("정시에", "정시퇴근", "정시출근", "정시도착"),
+    "과장": ("과장하", "과장되", "과장된", "과장법"),
+    "대리": ("대리운전", "대리만족", "대리구매"),
+    "아싸": ("잡아싸", "싸우"),
+    "즐~": ("즐거", "즐기", "즐겨"),
+}
+
 _TOKEN_RE = re.compile(r"[가-힣A-Za-z0-9]+|[ㅋㅎㅠㅜㅇㄹㄱㅅㅂㅈㄷ]{2,}|\^{2,}|~{2,}|\.{3,}")
 _JOSA_SUFFIX_RE = re.compile(
-    r"(은|는|이|가|을|를|의|에|에서|에게|한테|으로|로|과|와|도|만|부터|까지|처럼|보다|조차|마저)$"
+    r"(은|는|이|가|을|를|의|에|에서|에게|한테|으로|로|과|와|도|만|부터|까지|처럼|보다|조차|마저|랑|이랑)$"
 )
 
 
@@ -65,6 +73,7 @@ class LexicalScoreResult:
     domain_prior_logits: np.ndarray
     common_ratio: float
     common_attenuation: float
+    evidence_strength: float
     excluded_common_words: List[str] = field(default_factory=list)
     year_evidence: List[YearExpressionMatch] = field(default_factory=list)
     age_evidence: Dict[str, List[str]] = field(default_factory=dict)
@@ -73,6 +82,7 @@ class LexicalScoreResult:
         return {
             "common_ratio": round(float(self.common_ratio), 4),
             "common_attenuation": round(float(self.common_attenuation), 4),
+            "evidence_strength": round(float(self.evidence_strength), 4),
             "excluded_common_words": self.excluded_common_words,
             "year_evidence": [
                 {
@@ -104,7 +114,7 @@ def age_to_generation_index(age: float) -> int:
     return 4      # 50대 이상
 
 
-def _age_gaussian_distribution(estimated_age: float, sigma: float = 7.5) -> np.ndarray:
+def _age_gaussian_distribution(estimated_age: float, sigma: float = 7.2) -> np.ndarray:
     """Smooth Gaussian distribution across the 5 generation centers for an estimated age."""
     centers = np.array(GENERATION_CENTER_AGES, dtype=np.float32)
     clamped = float(np.clip(estimated_age, 12.0, 72.0))
@@ -115,16 +125,29 @@ def _age_gaussian_distribution(estimated_age: float, sigma: float = 7.5) -> np.n
     return weights.astype(np.float32)
 
 
+def _safe_keyword_match(keyword: str, text: str) -> bool:
+    """Match keyword while blocking known compound false positives for short Korean words."""
+    if keyword not in text:
+        return False
+    blocked = _FALSE_POSITIVE_COMPOUNDS.get(keyword)
+    if not blocked:
+        return True
+    cleaned = text
+    for fp in blocked:
+        cleaned = cleaned.replace(fp, " ")
+    return keyword in cleaned
+
+
 class LexicalTemporalScorer:
     """Computes interpretable lexical, temporal, and domain-age adjustment logits."""
 
     def __init__(
         self,
         lexicon_dir: Path = LEXICON_DIR,
-        year_weight: float = 1.10,
-        age_weight: float = 0.85,
-        domain_prior_weight: float = 0.45,
-        common_attenuation_strength: float = 0.40,
+        year_weight: float = 1.20,
+        age_weight: float = 0.95,
+        domain_prior_weight: float = 0.25,
+        common_attenuation_strength: float = 0.45,
     ) -> None:
         self.lexicon_dir = Path(lexicon_dir)
         self.year_weight = year_weight
@@ -162,6 +185,13 @@ class LexicalTemporalScorer:
         with path.open("r", encoding="utf-8") as f:
             return json.load(f)
 
+    def is_common_word(self, token: str) -> bool:
+        cleaned = re.sub(r"[^\w가-힣]", "", token)
+        if not cleaned:
+            return False
+        stem = _JOSA_SUFFIX_RE.sub("", cleaned) if len(cleaned) >= 2 else cleaned
+        return cleaned in self.common_words or stem in self.common_words
+
     def extract_tokens_and_common_words(self, text: str) -> Tuple[List[str], List[str], float]:
         """Extract surface tokens and identify age-agnostic common words (Feature 3)."""
         raw_tokens = _TOKEN_RE.findall(text)
@@ -186,9 +216,7 @@ class LexicalTemporalScorer:
         tokens = text.split()
         kept: List[str] = []
         for tok in tokens:
-            cleaned = re.sub(r"[^\w가-힣]", "", tok)
-            stem = _JOSA_SUFFIX_RE.sub("", cleaned) if len(cleaned) >= 2 else cleaned
-            if cleaned in self.common_words or stem in self.common_words:
+            if self.is_common_word(tok):
                 continue
             kept.append(tok)
         return " ".join(kept)
@@ -205,7 +233,7 @@ class LexicalTemporalScorer:
 
         # Feature 3: Common words are excluded from age-evidence scoring and attenuate confidence
         filtered_text = self._strip_common_words_from_text(text)
-        common_attenuation = max(0.45, 1.0 - self.common_attenuation_strength * common_ratio)
+        common_attenuation = max(0.35, 1.0 - self.common_attenuation_strength * common_ratio)
 
         # Feature 1: Era/year-characteristic expressions -> cohort age estimation
         year_logits = np.zeros(NUM_GENERATIONS, dtype=np.float32)
@@ -214,18 +242,16 @@ class LexicalTemporalScorer:
         for expr, meta in self.year_lexicon.items():
             if expr in self.common_words:
                 continue
-            if expr in text:
+            if _safe_keyword_match(expr, text):
                 peak_year = int(meta["peak_year"])
                 start_year = int(meta.get("start_year", peak_year - 3))
                 end_year = int(meta.get("end_year", peak_year + 3))
                 core_age = int(meta.get("core_age_at_peak", 20))
 
-                # Cohort model: someone using peak-era slang delta years later aged by delta
                 delta_years = max(-5, text_year - peak_year)
                 estimated_age = float(core_age + delta_years)
-                dist = _age_gaussian_distribution(estimated_age, sigma=7.5)
-                # Center around uniform so it shifts relative log-odds cleanly
-                year_logits += (dist - (1.0 / NUM_GENERATIONS)) * 3.5
+                dist = _age_gaussian_distribution(estimated_age, sigma=7.2)
+                year_logits += (dist - (1.0 / NUM_GENERATIONS)) * 3.8
 
                 inferred_gen = GENERATION_LABELS[age_to_generation_index(estimated_age)]
                 year_evidence.append(
@@ -249,7 +275,7 @@ class LexicalTemporalScorer:
             for kw, w in kw_map.items():
                 if kw in self.common_words:
                     continue
-                if kw in filtered_text or (len(kw) >= 3 and kw in text):
+                if _safe_keyword_match(kw, filtered_text) or (len(kw) >= 3 and _safe_keyword_match(kw, text)):
                     age_logits[gen_idx] += float(w)
                     matched_terms.append(kw)
 
@@ -261,9 +287,9 @@ class LexicalTemporalScorer:
             if matched_terms:
                 age_evidence[label] = matched_terms
 
-        # Compress extreme scores with tanh so lexical heuristics complement rather than drown neural logits
+        raw_evidence_strength = float(np.max(np.abs(year_logits)) + np.max(age_logits))
         if np.any(age_logits > 0):
-            age_logits = np.tanh(age_logits / 3.0) * 2.2
+            age_logits = np.tanh(age_logits / 3.2) * 2.5
 
         # Feature 5: Text-type <-> Generation association prior
         if doc_type_probs is not None and len(doc_type_probs) == len(DOC_TYPE_LABELS):
@@ -275,7 +301,6 @@ class LexicalTemporalScorer:
         else:
             domain_prior_logits = np.zeros(NUM_GENERATIONS, dtype=np.float32)
 
-        # Combine with common-word attenuation applied to lexical components
         adjustment_logits = (
             common_attenuation * (self.year_weight * year_logits + self.age_weight * age_logits)
             + self.domain_prior_weight * domain_prior_logits
@@ -288,6 +313,7 @@ class LexicalTemporalScorer:
             domain_prior_logits=domain_prior_logits,
             common_ratio=common_ratio,
             common_attenuation=common_attenuation,
+            evidence_strength=raw_evidence_strength,
             excluded_common_words=excluded_common,
             year_evidence=year_evidence,
             age_evidence=age_evidence,

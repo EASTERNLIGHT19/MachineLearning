@@ -1,18 +1,10 @@
 """End-to-end Author Generation Prediction Pipeline connecting all 3 Hugging Face models.
 
-Workflow:
-1. Input: Korean text + creation year.
-2. Stage 1 (klue/roberta-base): Classify document type (news/novel/community/dialogue) & clean probability.
-3. Stage 2 (Conditional Routing):
-   - If refined/clean text (news, novel)      -> monologg/koelectra-base-v3-discriminator + Fusion Head
-   - If unrefined/noisy text (community, sns) -> beomi/KcELECTRA-base-v2022 + Fusion Head
-   (Also supports soft_routing to blend both specialist models by clean_prob.)
-4. Stage 3 (LexicalTemporalScorer):
-   - Evaluate era/year-characteristic expressions (cohort age estimation)
-   - Evaluate generation-characteristic expressions (boost matching generation)
-   - Exclude age-agnostic common words (attenuate generic text confidence)
-   - Incorporate document-type <-> generation association prior
-5. Output: Final predicted generation among [10대, 20대, 30대, 40대, 50대 이상] + full explainability.
+Enhanced with:
+- Validation-calibrated temperature scaling per specialist model (reduces ECE & overconfidence)
+- Feature 3 Common-Word Entropy Gate: excludes common words from attended evidence and
+  dynamically softens prediction confidence when text consists mainly of age-agnostic words
+- Hard and Soft conditional routing between KoELECTRA (clean) and KcELECTRA (unrefined)
 """
 
 from __future__ import annotations
@@ -49,9 +41,10 @@ def _merge_subword_attentions(
     tokens: List[str],
     weights: np.ndarray,
     special_tokens: set[str],
+    scorer: Optional[LexicalTemporalScorer] = None,
     top_k: int = 6,
 ) -> List[Dict[str, float]]:
-    """Merge WordPiece subword tokens ('##' prefixes) and return top-K attended expressions."""
+    """Merge WordPiece subwords, exclude age-agnostic common words (Feature 3), and return top-K."""
     words: List[Tuple[str, float]] = []
     cur_word = ""
     cur_weight = 0.0
@@ -70,8 +63,15 @@ def _merge_subword_attentions(
     if cur_word:
         words.append((cur_word, cur_weight))
 
-    # Filter trivial punctuation-only tokens and sort by descending attention
-    filtered = [(w, score) for w, score in words if len(w.strip()) >= 1 and any(c.isalnum() or "가" <= c <= "힣" or "ㄱ" <= c <= "ㅎ" for c in w)]
+    filtered = []
+    for w, score in words:
+        if not (len(w.strip()) >= 1 and any(c.isalnum() or "가" <= c <= "힣" or "ㄱ" <= c <= "ㅎ" for c in w)):
+            continue
+        # Feature 3: exclude generic common words from generation-evidence attention display
+        if scorer is not None and scorer.is_common_word(w):
+            continue
+        filtered.append((w, score))
+
     filtered.sort(key=lambda x: x[1], reverse=True)
 
     result = []
@@ -94,24 +94,21 @@ class AuthorGenerationPipeline:
         checkpoint_dir: Path = CHECKPOINT_DIR,
         device: Optional[str] = None,
         max_length: int = DEFAULT_MAX_LENGTH,
-        lexical_weight: float = 0.70,
+        lexical_weight: float = 0.85,
     ) -> None:
         self.checkpoint_dir = Path(checkpoint_dir)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.max_length = max_length
         self.lexical_weight = lexical_weight
 
-        # Load Tokenizers directly from Hugging Face Hub
         self.type_tokenizer = AutoTokenizer.from_pretrained(MODEL_ID_TYPE)
         self.clean_tokenizer = AutoTokenizer.from_pretrained(MODEL_ID_CLEAN)
         self.noisy_tokenizer = AutoTokenizer.from_pretrained(MODEL_ID_NOISY)
 
-        # Build the 3 Hugging Face Models + Generation Fusion Heads
         self.type_model = TextTypeClassifier(MODEL_ID_TYPE, unfreeze_last_n=0)
         self.clean_model = build_clean_generation_model(unfreeze_last_n=0)
         self.noisy_model = build_noisy_generation_model(unfreeze_last_n=0)
 
-        # Load trained checkpoints if available
         self.loaded_checkpoints = {
             "type_classifier": self.type_model.load_checkpoint(
                 self.checkpoint_dir / "type_classifier", map_location=str(self.device)
@@ -175,12 +172,15 @@ class AuthorGenerationPipeline:
                 token_type_ids=enc.get("token_type_ids").to(self.device) if "token_type_ids" in enc else None,
             )
 
-        logits = out["logits"][0].cpu().numpy()
+        # Apply validation-calibrated temperature scaling so neural logits stay well-calibrated
+        temp = max(float(getattr(model, "temperature", 1.0)), 0.5)
+        calibrated_logits = (out["logits"][0].cpu().numpy()) / temp
+
         attn_weights = out["token_weights"][0].cpu().numpy()
         tokens = tokenizer.convert_ids_to_tokens(enc["input_ids"][0].tolist())
         specials = set(tokenizer.all_special_tokens)
-        top_tokens = _merge_subword_attentions(tokens, attn_weights, specials, top_k=6)
-        return logits, top_tokens
+        top_tokens = _merge_subword_attentions(tokens, attn_weights, specials, scorer=self.scorer, top_k=6)
+        return calibrated_logits, top_tokens
 
     def predict(
         self,
@@ -226,8 +226,19 @@ class AuthorGenerationPipeline:
         # Stage 3: Lexical, temporal, common-word exclusion, and domain-age association adjustment
         lex_res = self.scorer.score(text, year=year, doc_type_probs=doc_type_probs)
 
-        # Combine neural logits + lexical/temporal adjustments
+        # Fuse calibrated neural logits + lexical/temporal adjustments
         final_logits = neural_logits + lex_w * lex_res.adjustment_logits
+
+        # Feature 3 Common-Word Entropy Gate:
+        # When text is dominated by age-agnostic common words AND lacks specific age/era evidence,
+        # increase softmax temperature to prevent overconfident hallucinations on neutral text.
+        is_ambiguous_common = (lex_res.common_ratio >= 0.35) and (lex_res.evidence_strength < 0.4)
+        if is_ambiguous_common:
+            neutrality_temp = 1.0 + 4.5 * (lex_res.common_ratio ** 1.3)
+            final_logits = final_logits / neutrality_temp
+        elif lex_res.common_ratio >= 0.25 and lex_res.evidence_strength < 0.8:
+            final_logits = final_logits / (1.0 + 1.2 * lex_res.common_ratio)
+
         shifted = final_logits - np.max(final_logits)
         exp_l = np.exp(shifted)
         final_probs = exp_l / np.sum(exp_l)
@@ -240,6 +251,7 @@ class AuthorGenerationPipeline:
             "input_year": int(year),
             "predicted_generation": pred_label,
             "confidence": round(float(final_probs[pred_idx]), 4),
+            "is_ambiguous_common_text": bool(is_ambiguous_common),
             "generation_probabilities": {
                 GENERATION_LABELS[i]: round(float(final_probs[i]), 4)
                 for i in range(len(GENERATION_LABELS))

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -30,23 +30,12 @@ from config import (
 
 
 def configure_backbone_freezing(backbone: nn.Module, unfreeze_last_n: int = 1) -> int:
-    """Freeze/unfreeze Transformer encoder layers flexibly for CPU or GPU training.
-
-    Args:
-        backbone: Hugging Face AutoModel backbone.
-        unfreeze_last_n:
-            -1 -> full fine-tuning (all parameters trainable)
-             0 -> freeze entire backbone (train custom heads only)
-             k -> freeze embeddings & lower layers, unfreeze last k transformer layers
-    Returns:
-        Number of trainable backbone parameters.
-    """
+    """Freeze/unfreeze Transformer encoder layers flexibly for CPU or GPU training."""
     if unfreeze_last_n < 0:
         for p in backbone.parameters():
             p.requires_grad = True
         return sum(p.numel() for p in backbone.parameters() if p.requires_grad)
 
-    # Freeze all first
     for p in backbone.parameters():
         p.requires_grad = False
 
@@ -63,6 +52,31 @@ def configure_backbone_freezing(backbone: nn.Module, unfreeze_last_n: int = 1) -
                 p.requires_grad = True
 
     return sum(p.numel() for p in backbone.parameters() if p.requires_grad)
+
+
+def get_differential_param_groups(
+    model: nn.Module,
+    backbone_lr: float = 3e-5,
+    head_lr: float = 4e-4,
+    weight_decay: float = 0.01,
+) -> List[Dict]:
+    """Use gentler learning rate for pretrained Transformer layers and faster LR for fusion heads."""
+    backbone_params = []
+    head_params = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if name.startswith("backbone."):
+            backbone_params.append(param)
+        else:
+            head_params.append(param)
+
+    groups = []
+    if backbone_params:
+        groups.append({"params": backbone_params, "lr": backbone_lr, "weight_decay": weight_decay})
+    if head_params:
+        groups.append({"params": head_params, "lr": head_lr, "weight_decay": weight_decay})
+    return groups
 
 
 def encode_year_features(years: torch.Tensor) -> torch.Tensor:
@@ -114,6 +128,7 @@ class TextTypeClassifier(nn.Module):
         super().__init__()
         self.model_id = model_id
         self.num_doc_types = num_doc_types
+        self.temperature: float = 1.0
         self.config = AutoConfig.from_pretrained(model_id)
         self.backbone = AutoModel.from_pretrained(model_id)
         configure_backbone_freezing(self.backbone, unfreeze_last_n=unfreeze_last_n)
@@ -135,13 +150,12 @@ class TextTypeClassifier(nn.Module):
         attention_mask: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
-        seq_out = outputs.last_hidden_state  # [B, L, H]
+        seq_out = outputs.last_hidden_state
         cls_vec = seq_out[:, 0, :]
         attn_vec, attn_weights = self.pooler(seq_out, attention_mask)
         fused = torch.cat([cls_vec, attn_vec], dim=-1)
         logits = self.classifier(fused)
-        probs = torch.softmax(logits, dim=-1)
-        # Clean = news (idx 0) + novel (idx 1)
+        probs = torch.softmax(logits / max(self.temperature, 0.25), dim=-1)
         clean_prob = probs[:, 0] + probs[:, 1]
         return {
             "logits": logits,
@@ -150,10 +164,10 @@ class TextTypeClassifier(nn.Module):
             "token_weights": attn_weights,
         }
 
-    def save_checkpoint(self, save_dir: Path, unfreeze_last_n: int = 1) -> None:
+    def save_checkpoint(self, save_dir: Path, unfreeze_last_n: int = 1, temperature: float = 1.0) -> None:
         save_dir = Path(save_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
-        # Save trainable parameters (all custom head params + any unfrozen backbone params)
+        self.temperature = float(temperature)
         state = {
             name: tensor.detach().cpu()
             for name, tensor in self.named_parameters()
@@ -166,27 +180,26 @@ class TextTypeClassifier(nn.Module):
             "num_doc_types": self.num_doc_types,
             "doc_type_labels": DOC_TYPE_LABELS,
             "unfreeze_last_n": unfreeze_last_n,
+            "temperature": round(self.temperature, 4),
         }
         (save_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def load_checkpoint(self, save_dir: Path, map_location: str = "cpu") -> bool:
-        ckpt_path = Path(save_dir) / "model_delta.pt"
+        save_dir = Path(save_dir)
+        ckpt_path = save_dir / "model_delta.pt"
         if not ckpt_path.exists():
             return False
         state = torch.load(ckpt_path, map_location=map_location, weights_only=True)
         self.load_state_dict(state, strict=False)
+        meta_path = save_dir / "meta.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.temperature = float(meta.get("temperature", 1.0))
         return True
 
 
 class GenerationFusionClassifier(nn.Module):
-    """Model 2 (KoELECTRA) & Model 3 (KcELECTRA) with Temporal + Domain Feature Fusion for 5 Generations.
-
-    Architecture:
-        Text -> Backbone (KoELECTRA / KcELECTRA) -> [CLS ; AttentionPool] -> text_proj (H)
-        Year -> Fourier/Normalized Temporal Features (4) -> year_encoder -> year_emb (32)
-        DocType Probs (4) -> type_encoder -> type_emb (32)
-        Fusion: concat([text_proj, year_emb, type_emb]) -> LayerNorm -> Residual MLP -> 5-class Logits
-    """
+    """Model 2 (KoELECTRA) & Model 3 (KcELECTRA) with Temporal + Domain Feature Fusion for 5 Generations."""
 
     def __init__(
         self,
@@ -199,9 +212,10 @@ class GenerationFusionClassifier(nn.Module):
     ) -> None:
         super().__init__()
         self.model_id = model_id
-        self.domain_role = domain_role  # "clean" (KoELECTRA) or "noisy" (KcELECTRA)
+        self.domain_role = domain_role
         self.num_generations = num_generations
         self.num_doc_types = num_doc_types
+        self.temperature: float = 1.0
 
         self.config = AutoConfig.from_pretrained(model_id)
         self.backbone = AutoModel.from_pretrained(model_id)
@@ -216,18 +230,19 @@ class GenerationFusionClassifier(nn.Module):
             nn.Dropout(dropout),
         )
 
+        # Higher metadata dropout prevents shortcutting on year/doc_type instead of reading text
         self.year_encoder = nn.Sequential(
             nn.Linear(4, 32),
             nn.GELU(),
             nn.LayerNorm(32),
-            nn.Dropout(0.30),
+            nn.Dropout(0.35),
         )
 
         self.type_encoder = nn.Sequential(
             nn.Linear(num_doc_types, 32),
             nn.GELU(),
             nn.LayerNorm(32),
-            nn.Dropout(0.25),
+            nn.Dropout(0.35),
         )
 
         fusion_dim = hidden_size + 32 + 32
@@ -256,7 +271,7 @@ class GenerationFusionClassifier(nn.Module):
             backbone_kwargs["token_type_ids"] = token_type_ids
 
         outputs = self.backbone(**backbone_kwargs)
-        seq_out = outputs.last_hidden_state  # [B, L, H]
+        seq_out = outputs.last_hidden_state
         cls_vec = seq_out[:, 0, :]
         attn_vec, attn_weights = self.pooler(seq_out, attention_mask)
         text_vec = self.text_proj(torch.cat([cls_vec, attn_vec], dim=-1))
@@ -275,9 +290,15 @@ class GenerationFusionClassifier(nn.Module):
             )
         type_emb = self.type_encoder(doc_type_probs.to(device).float())
 
+        # During training, randomly drop metadata vectors 25% of the time so text representation stays primary
+        if self.training:
+            meta_keep = (torch.rand((batch_size, 1), device=device) > 0.25).float()
+            year_emb = year_emb * meta_keep
+            type_emb = type_emb * meta_keep
+
         fused = torch.cat([text_vec, year_emb, type_emb], dim=-1)
         logits = self.classifier(fused)
-        probs = torch.softmax(logits, dim=-1)
+        probs = torch.softmax(logits / max(self.temperature, 0.25), dim=-1)
 
         return {
             "logits": logits,
@@ -285,9 +306,10 @@ class GenerationFusionClassifier(nn.Module):
             "token_weights": attn_weights,
         }
 
-    def save_checkpoint(self, save_dir: Path, unfreeze_last_n: int = 1) -> None:
+    def save_checkpoint(self, save_dir: Path, unfreeze_last_n: int = 1, temperature: float = 1.0) -> None:
         save_dir = Path(save_dir)
         save_dir.mkdir(parents=True, exist_ok=True)
+        self.temperature = float(temperature)
         state = {
             name: tensor.detach().cpu()
             for name, tensor in self.named_parameters()
@@ -301,15 +323,21 @@ class GenerationFusionClassifier(nn.Module):
             "num_generations": self.num_generations,
             "generation_labels": GENERATION_LABELS,
             "unfreeze_last_n": unfreeze_last_n,
+            "temperature": round(self.temperature, 4),
         }
         (save_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def load_checkpoint(self, save_dir: Path, map_location: str = "cpu") -> bool:
-        ckpt_path = Path(save_dir) / "model_delta.pt"
+        save_dir = Path(save_dir)
+        ckpt_path = save_dir / "model_delta.pt"
         if not ckpt_path.exists():
             return False
         state = torch.load(ckpt_path, map_location=map_location, weights_only=True)
         self.load_state_dict(state, strict=False)
+        meta_path = save_dir / "meta.json"
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.temperature = float(meta.get("temperature", 1.0))
         return True
 
 
