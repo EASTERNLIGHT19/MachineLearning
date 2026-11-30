@@ -970,7 +970,7 @@ def collect_streaming_samples(
     # Optional public GitHub streaming supplements (Chatbot_data dialogue + NSMC weak-labeled reviews)
     if include_public_supplements:
         _consume("github_chatbot_dialogue", stream_github_chatbot_dialogue(max_samples=max(120, max_per_source // 2), labeler=labeler))
-        _consume("github_nsmc_weak_labeled", stream_github_nsmc_reviews(max_samples=120, only_labeled=True, max_scan=6000, labeler=labeler))
+        _consume("github_nsmc_weak_labeled", stream_github_nsmc_reviews(max_samples=max(160, max_per_source), only_labeled=True, max_scan=15000, labeler=labeler))
 
     # Optional balanced 5-generation in-memory calibration seeds
     if include_calibration_seeds:

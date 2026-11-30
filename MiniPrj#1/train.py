@@ -188,6 +188,7 @@ def train_type_classifier(
     head_lr: float,
     max_length: int,
     unfreeze_last_n: int,
+    patience: int,
     seed: int,
 ) -> Dict:
     print("\n" + "=" * 72, flush=True)
@@ -238,6 +239,7 @@ def train_type_classifier(
 
     best_score = -1.0
     best_temp = 1.0
+    no_improve = 0
     history = []
 
     for epoch in range(1, epochs + 1):
@@ -301,7 +303,13 @@ def train_type_classifier(
         if composite >= best_score:
             best_score = composite
             best_temp = calibrate_temperature(val_logits, y_true)
+            no_improve = 0
             model.save_checkpoint(checkpoint_dir / "type_classifier", unfreeze_last_n=unfreeze_last_n, temperature=best_temp)
+        else:
+            no_improve += 1
+            if patience > 0 and no_improve >= patience:
+                print(f"  [Early Stopping] No improvement for {patience} epochs. Stopping at epoch {epoch}.", flush=True)
+                break
 
     return {
         "model_id": MODEL_ID_TYPE,
@@ -385,6 +393,7 @@ def train_generation_specialist(
     max_length: int,
     unfreeze_last_n: int,
     enable_pseudo_label: bool,
+    patience: int,
     seed: int,
 ) -> Dict:
     print("\n" + "=" * 72, flush=True)
@@ -439,13 +448,14 @@ def train_generation_specialist(
 
     best_score = -1.0
     best_temp = 1.2
+    no_improve = 0
     history = []
     pseudo_added = 0
     active_train_samples = list(train_samples)
 
     for epoch in range(1, epochs + 1):
         # Optional Teacher-Student pseudo-labeling halfway through training
-        if enable_pseudo_label and epoch == max(2, epochs - 1) and unlabeled_pool:
+        if enable_pseudo_label and epoch == max(2, epochs // 2 + 1) and unlabeled_pool:
             pseudo = _generate_pseudo_labeled_samples(
                 model, tokenizer, unlabeled_pool, device, max_length=max_length
             )
@@ -514,7 +524,13 @@ def train_generation_specialist(
         if composite >= best_score:
             best_score = composite
             best_temp = calibrate_temperature(val_logits, y_true)
+            no_improve = 0
             model.save_checkpoint(save_subdir, unfreeze_last_n=unfreeze_last_n, temperature=best_temp)
+        else:
+            no_improve += 1
+            if patience > 0 and no_improve >= patience:
+                print(f"  [Early Stopping] No improvement for {patience} epochs. Stopping at epoch {epoch}.", flush=True)
+                break
 
     best_macro = max(h["val_macro_f1"] for h in history) if history else 0.0
     best_acc = max(h["val_acc"] for h in history) if history else 0.0
@@ -541,6 +557,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no_calibration_seeds", action="store_true")
     parser.add_argument("--no_pseudo_label", action="store_true")
     parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--patience", type=int, default=3, help="Early stopping patience (0 to disable).")
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--backbone_lr", type=float, default=4e-5)
     parser.add_argument("--head_lr", type=float, default=5e-4)
@@ -607,6 +624,7 @@ def main() -> None:
             head_lr=args.head_lr,
             max_length=args.max_length,
             unfreeze_last_n=args.unfreeze_last_n,
+            patience=args.patience,
             seed=args.seed,
         )
 
@@ -656,6 +674,7 @@ def main() -> None:
             max_length=args.max_length,
             unfreeze_last_n=args.unfreeze_last_n,
             enable_pseudo_label=not args.no_pseudo_label,
+            patience=args.patience,
             seed=args.seed,
         )
 
@@ -679,6 +698,7 @@ def main() -> None:
             max_length=args.max_length,
             unfreeze_last_n=args.unfreeze_last_n,
             enable_pseudo_label=not args.no_pseudo_label,
+            patience=args.patience,
             seed=args.seed,
         )
 
